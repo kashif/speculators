@@ -46,7 +46,7 @@ There are many ways to contribute to Speculators:
 
 Before contributing, ensure you have the following installed:
 
-- Python 3.10 or higher
+- Python 3.11 or higher
 - pip (Python package manager)
 - Git
 
@@ -108,6 +108,24 @@ To automatically fix style issues, use:
 ```bash
 make style
 ```
+
+Both targets include tracked and new, unignored Markdown files in the current checkout, using Git's standard ignore rules.
+
+### Pre-commit Hooks
+
+We provide [pre-commit](https://pre-commit.com/) hooks that run the same linting, formatting, and type checks as `make quality` (plus a DCO sign-off hook) before each commit, so problems are caught locally instead of in CI. After installing the `[dev]` dependencies, enable them once per clone:
+
+```bash
+pre-commit install
+```
+
+The hooks then run automatically on `git commit`. To run them against all files on demand:
+
+```bash
+pre-commit run --all-files
+```
+
+To bypass the hooks for a single commit, use `git commit --no-verify`; to skip one hook, prefix the command with `SKIP=<hook-id>` (e.g. `SKIP=mypy`).
 
 ## Running Tests
 
@@ -192,6 +210,8 @@ git rebase --signoff master
 
 6. **Open a Pull Request**: From the fork repository, use the contribute button to open a pull request to the original repository's main branch. Provide a clear description of your changes and link any related issues.
 
+PR reviews follow the criteria in [`.claude/skills/pr-review/references/rubric.md`](.claude/skills/pr-review/references/rubric.md). To run the same review on your own PR before asking for one, use `/pr-review <number>` in Claude Code; it drafts the review without posting anything.
+
 ## Reporting Issues
 
 If you encounter a bug or have a feature request, please open an issue on GitHub. Include as much detail as possible, such as:
@@ -207,6 +227,7 @@ We are committed to fostering a welcoming and inclusive community. Please read a
 ## Additional Resources
 
 - [CODE_OF_CONDUCT.md](https://github.com/vllm-project/speculators/blob/main/CODE_OF_CONDUCT.md): Our expectations for community behavior.
+- [AI_POLICY.md](./AI_POLICY.md): Expectations for AI-assisted contributions.
 - [Makefile](https://github.com/vllm-project/speculators/blob/main/Makefile): Quality check and style commands.
 
 ## License

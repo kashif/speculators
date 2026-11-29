@@ -1,6 +1,10 @@
 # Train a Speculator
 
-This tutorial walks you through training a speculator model end to end, from raw data to a checkpoint served in vLLM. It covers **Eagle-3**, **P-EAGLE**, **DFlash**, **DFlash2**, **DSpark**, and **MTP** in all three training modes.
+This tutorial walks you through training a speculator model end to end, from raw data to a checkpoint served in vLLM. It covers **Eagle-3**, **P-EAGLE**, **DFlash**, **DFlash2**, **DSpark**, and **MTP**, in both online and offline training modes.
+
+> ⚠️ **Warning: P-EAGLE is deprecated**
+>
+> P-EAGLE training is scheduled for removal in Speculators 0.11. Selecting it emits a `FutureWarning`.
 
 Pick an algorithm and a training mode below; the rest of the walkthrough is the same for every combination. The examples use `Qwen/Qwen3-8B` as the target model -- except for MTP, which needs a verifier with native MTP layers and so uses `Qwen/Qwen3.5-9B`. The process is the same for other models.
 
@@ -62,15 +66,9 @@ Hidden states are pre-generated to disk, then read back. Use when GPU resources 
 
 ///
 
-/// tab | Hybrid
-
-Hidden states are generated on demand during epoch 0, cached, then reused. Use when you want to pay the generation cost once and reuse it across epochs.
-
-///
-
 ## Step 0: Setup Your Environment
 
-This tutorial drives the pipeline through the scripts in the repository (`scripts/prepare_data.py`, `scripts/train.py`, and so on). Those are not part of the published PyPI package, so start by cloning the repo -- every command below is run from its root:
+This tutorial drives the pipeline through CLI commands (`speculators prepare-data`, `speculators train`, and so on). Start by cloning the repo -- every command below is run from its root:
 
 ```bash
 git clone https://github.com/vllm-project/speculators.git
@@ -90,44 +88,48 @@ uv pip install -e .
 # vLLM venv (for serving the target model)
 uv venv vllm_venv
 source vllm_venv/bin/activate
-uv pip install "vllm>=0.22.0"
+uv pip install "vllm>=0.27.1"
 ```
 
 Note: if you are using an experiment tracker (e.g. trackio, wandb, tensorboard, mlflow), install it in the speculators venv manually.
 
 **Prerequisites:**
 
-- Python 3.10+
+- Python 3.11+
 - One or more accelerators (NVIDIA GPU, AMD GPU, or Ascend NPU)
-- For offline and hybrid modes, disk space for the cached hidden states -- see [Estimating Disk Space](#estimating-disk-space-requirements)
+- For offline mode, disk space for the cached hidden states -- see [Estimating Disk Space](#estimating-disk-space-requirements)
 - For MTP, a verifier with native MTP layers (e.g. `Qwen/Qwen3.5-9B`, `Qwen/Qwen3.5-0.8B`)
 
 ## Step 1: Prepare Your Data
 
 Speculator training data must contain responses produced by the target model. You can create it with [Response Regeneration](response_regeneration.md) or supply on-policy data from your own generation pipeline.
 
-Response Regeneration writes speculator-format rows containing `input_ids` and `loss_mask`, which `prepare_data.py` can use directly:
+Response Regeneration writes speculator-format rows containing `input_ids` and `loss_mask`, which `speculators prepare-data` can use directly:
 
 ```bash
 # in speculators venv
-python scripts/prepare_data.py \
+speculators prepare-data \
   --model Qwen/Qwen3-8B \
   --data ./target_responses.jsonl \
   --output ./output \
   --max-samples 5000 \
-  --seq-length 8192
+  --seq-length 8192 \
+  --no-skip-token-freq
 ```
 
 If your generation pipeline saves natural-language conversations instead, start the target model's vLLM server as described in Step 2, then use its render endpoint to convert those responses into speculator format:
 
+Set the rendering server's `--max-model-len` above `--seq-length` (for example, at least `8193` for the `8192`-token preparation below) so vLLM has room for an output token. If this is too large for the model or available memory, lower `--seq-length` instead.
+
 ```bash
-python scripts/prepare_data.py \
+speculators prepare-data \
   --model Qwen/Qwen3-8B \
   --data ./on_policy_conversations.jsonl \
   --render-endpoint http://localhost:8000 \
   --output ./output \
   --max-samples 5000 \
-  --seq-length 8192
+  --seq-length 8192 \
+  --no-skip-token-freq
 ```
 
 The render endpoint applies the serving chat template, tokenizes each turn, and derives its loss mask. It does not generate responses or make a dataset on-policy, so the assistant responses must already come from the same target model and generation configuration used for training.
@@ -140,6 +142,7 @@ The render endpoint applies the serving chat template, tokenizes each turn, and 
 - `--output` - Where to save preprocessed data
 - `--max-samples` - Limit samples (optional, good for testing/getting started)
 - `--seq-length` - Maximum sequence length
+- `--no-skip-token-freq` - Write `token_freq.pt`, which `speculators train --draft-vocab-size` needs to build the reduced draft vocab. Omit it if you train with the full verifier vocabulary.
 
 **Expected output:**
 
@@ -154,7 +157,7 @@ output/
 
 **Time:** ~15 seconds to ~2 minutes for 5K samples, depending on dataset and tokenizer.
 
-**Note:** This step sets up the dataset used to train your model and is the same for every algorithm and mode. It's important that any data configuration choices are made at this stage. For example, limiting the data sample length, filtering out samples with limited assistant response tokens, handling multi-turn conversation responses, etc. For more information please see the [prepare_data.py cli reference](/cli/prepare_data.md).
+**Note:** This step sets up the dataset used to train your model and is the same for every algorithm and mode. It's important that any data configuration choices are made at this stage. For example, limiting the data sample length, filtering out samples with limited assistant response tokens, handling multi-turn conversation responses, etc. For more information please see the [prepare-data CLI reference](/cli/prepare_data.md).
 
 ## Step 2: Launch vLLM Server
 
@@ -180,6 +183,12 @@ CUDA_VISIBLE_DEVICES=0 python scripts/launch_vllm.py Qwen/Qwen3.5-9B \
   --target-layer-ids 32 \
   -- --port 8000
 ```
+
+/// admonition | Multi-node? type: tip
+
+If the target model doesn't fit on a single node, or you want extraction and training on separate machines, see [Multi-Node Training](multi_node_training.md) for how to use the Mooncake backend to stream hidden states across nodes.
+
+///
 
 **The `--` separator:** Anything after `--` is passed directly to vLLM. Common options:
 
@@ -208,11 +217,11 @@ Nothing to do here -- training generates hidden states on demand from the live v
 
 /// tab | Offline
 
-Use `data_generation_offline.py` to pre-generate all hidden states before training starts:
+Use `speculators generate-offline-data` to pre-generate all hidden states before training starts:
 
 ```bash
 # in speculators venv
-python scripts/data_generation_offline.py \
+speculators generate-offline-data \
   --preprocessed-data ./output \
   --endpoint http://localhost:8000/v1 \
   --output ./output/hidden_states \
@@ -256,12 +265,12 @@ If you have access to multiple machines, each with its own vLLM server, you can 
 
 ```bash
 # On node 0
-python scripts/data_generation_offline.py \
+speculators generate-offline-data \
   --preprocessed-data ./output --output ./output/hidden_states \
   --max-samples 5000 --world-size 2 --rank 0
 
 # On node 1
-python scripts/data_generation_offline.py \
+speculators generate-offline-data \
   --preprocessed-data ./output --output ./output/hidden_states \
   --max-samples 5000 --world-size 2 --rank 1
 ```
@@ -276,13 +285,7 @@ python scripts/data_generation_offline.py \
 # Press Ctrl+C in the vLLM terminal
 ```
 
-**Note:** For more information on usage, please see the [data_generation_offline.py cli reference](/cli/data_generation_offline.md).
-
-///
-
-/// tab | Hybrid
-
-Nothing to do up front. The first epoch generates hidden states from the live vLLM server and caches them to `--hidden-states-path`; subsequent epochs read from that cache. Leave vLLM running and continue to Step 4.
+**Note:** For more information on usage, please see the [generate-offline-data cli reference](/cli/data_generation_offline.md).
 
 ///
 
@@ -299,7 +302,7 @@ The commands below assume a four-GPU node: vLLM holds GPUs 0-1 from Step 2, so t
 ```bash
 # in speculators venv
 CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
-  scripts/train.py \
+  -m speculators.train \
   --verifier-name-or-path Qwen/Qwen3-8B \
   --data-path ./output \
   --save-path ./output/checkpoints \
@@ -307,8 +310,7 @@ CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
   --epochs 5 \
   --total-seq-len 8192 \
   --vllm-endpoint http://localhost:8000/v1 \
-  --on-missing generate \
-  --on-generate delete
+  --on-missing generate
 ```
 
 ///
@@ -318,7 +320,7 @@ CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
 ```bash
 # in speculators venv
 CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
-  scripts/train.py \
+  -m speculators.train \
   --verifier-name-or-path Qwen/Qwen3-8B \
   --data-path ./output \
   --save-path ./output/checkpoints \
@@ -332,8 +334,7 @@ CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
   --scheduler-type cosine \
   --lr 6e-4 \
   --vllm-endpoint http://localhost:8000/v1 \
-  --on-missing generate \
-  --on-generate delete
+  --on-missing generate
 ```
 
 ///
@@ -343,7 +344,7 @@ CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
 ```bash
 # in speculators venv
 CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
-  scripts/train.py \
+  -m speculators.train \
   --verifier-name-or-path Qwen/Qwen3-8B \
   --data-path ./output \
   --save-path ./output/checkpoints \
@@ -354,8 +355,7 @@ CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
   --num-layers 5 \
   --lr 3e-4 \
   --vllm-endpoint http://localhost:8000/v1 \
-  --on-missing generate \
-  --on-generate delete
+  --on-missing generate
 ```
 
 ///
@@ -365,7 +365,7 @@ CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
 ```bash
 # in speculators venv
 CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
-  scripts/train.py \
+  -m speculators.train \
   --verifier-name-or-path Qwen/Qwen3-8B \
   --data-path ./output \
   --save-path ./output/checkpoints \
@@ -375,8 +375,7 @@ CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
   --num-layers 5 \
   --lr 3e-4 \
   --vllm-endpoint http://localhost:8000/v1 \
-  --on-missing generate \
-  --on-generate delete
+  --on-missing generate
 ```
 
 ///
@@ -386,7 +385,7 @@ CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
 ```bash
 # in speculators venv
 CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
-  scripts/train.py \
+  -m speculators.train \
   --verifier-name-or-path Qwen/Qwen3-8B \
   --data-path ./output \
   --save-path ./output/checkpoints \
@@ -398,8 +397,7 @@ CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
   --lr 3e-4 \
   --loss-fn '{"ce": 0.1, "tv": 0.9}' \
   --vllm-endpoint http://localhost:8000/v1 \
-  --on-missing generate \
-  --on-generate delete
+  --on-missing generate
 ```
 
 ///
@@ -409,7 +407,7 @@ CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
 ```bash
 # in speculators venv
 CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
-  scripts/train.py \
+  -m speculators.train \
   --verifier-name-or-path Qwen/Qwen3.5-9B \
   --data-path ./output \
   --save-path ./output/checkpoints \
@@ -418,14 +416,13 @@ CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
   --speculator-type mtp \
   --target-layer-ids 32 \
   --vllm-endpoint http://localhost:8000/v1 \
-  --on-missing generate \
-  --on-generate delete
+  --on-missing generate
 ```
 
 Then stitch the finetuned MTP weights back into the verifier checkpoint. This produces a self-contained checkpoint deployable on vLLM with native MTP speculative decoding:
 
 ```bash
-python scripts/stitch_mtp.py \
+speculators stitch-mtp \
   ./output/checkpoints/checkpoint_best \
   Qwen/Qwen3.5-9B \
   --output-path ./output/stitched
@@ -437,7 +434,6 @@ python scripts/stitch_mtp.py \
 
 - `--vllm-endpoint` - vLLM server URL (localhost endpoint where vLLM is served)
 - `--on-missing generate` - Generate hidden states on-the-fly
-- `--on-generate delete` - Delete generated hidden states after use (saves disk space)
 
 ////
 
@@ -452,7 +448,7 @@ The commands below assume a four-GPU node: since vLLM is no longer needed once d
 ```bash
 # in speculators venv
 CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
-  scripts/train.py \
+  -m speculators.train \
   --verifier-name-or-path Qwen/Qwen3-8B \
   --data-path ./output \
   --save-path ./output/checkpoints \
@@ -470,7 +466,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
 ```bash
 # in speculators venv
 CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
-  scripts/train.py \
+  -m speculators.train \
   --verifier-name-or-path Qwen/Qwen3-8B \
   --data-path ./output \
   --save-path ./output/checkpoints \
@@ -494,7 +490,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
 ```bash
 # in speculators venv
 CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
-  scripts/train.py \
+  -m speculators.train \
   --verifier-name-or-path Qwen/Qwen3-8B \
   --data-path ./output \
   --save-path ./output/checkpoints \
@@ -515,7 +511,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
 ```bash
 # in speculators venv
 CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
-  scripts/train.py \
+  -m speculators.train \
   --verifier-name-or-path Qwen/Qwen3-8B \
   --data-path ./output \
   --save-path ./output/checkpoints \
@@ -535,7 +531,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
 ```bash
 # in speculators venv
 CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
-  scripts/train.py \
+  -m speculators.train \
   --verifier-name-or-path Qwen/Qwen3-8B \
   --data-path ./output \
   --save-path ./output/checkpoints \
@@ -557,7 +553,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
 ```bash
 # in speculators venv
 CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
-  scripts/train.py \
+  -m speculators.train \
   --verifier-name-or-path Qwen/Qwen3.5-9B \
   --data-path ./output \
   --save-path ./output/checkpoints \
@@ -572,7 +568,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
 Then stitch the finetuned MTP weights back into the verifier checkpoint. This produces a self-contained checkpoint deployable on vLLM with native MTP speculative decoding:
 
 ```bash
-python scripts/stitch_mtp.py \
+speculators stitch-mtp \
   ./output/checkpoints/checkpoint_best \
   Qwen/Qwen3.5-9B \
   --output-path ./output/stitched
@@ -587,174 +583,15 @@ python scripts/stitch_mtp.py \
 
 ////
 
-//// tab | Hybrid
-
-Wait for vLLM to finish launching. In a **separate terminal** on the same node, start training. The first epoch generates hidden states from the live vLLM server and caches them; later epochs read the cache. vLLM can be stopped after the first epoch.
-
-The commands below assume a four-GPU node: vLLM holds GPUs 0-1 from Step 2, so training takes 2-3. Adjust `CUDA_VISIBLE_DEVICES` and `--nproc_per_node` to your machine
-
-/// tab | Eagle-3
-
-```bash
-# in speculators venv
-CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
-  scripts/train.py \
-  --verifier-name-or-path Qwen/Qwen3-8B \
-  --data-path ./output \
-  --save-path ./output/checkpoints \
-  --draft-vocab-size 32000 \
-  --epochs 5 \
-  --total-seq-len 8192 \
-  --hidden-states-path ./output/hidden_states \
-  --vllm-endpoint http://localhost:8000/v1 \
-  --on-missing generate \
-  --on-generate cache
-```
-
-///
-
-/// tab | P-EAGLE
-
-```bash
-# in speculators venv
-CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
-  scripts/train.py \
-  --verifier-name-or-path Qwen/Qwen3-8B \
-  --data-path ./output \
-  --save-path ./output/checkpoints \
-  --draft-vocab-size 32000 \
-  --epochs 5 \
-  --total-seq-len 8192 \
-  --speculator-type peagle \
-  --num-layers 4 \
-  --num-depths 4 \
-  --no-norm-before-residual \
-  --scheduler-type cosine \
-  --lr 6e-4 \
-  --hidden-states-path ./output/hidden_states \
-  --vllm-endpoint http://localhost:8000/v1 \
-  --on-missing generate \
-  --on-generate cache
-```
-
-///
-
-/// tab | DFlash
-
-```bash
-# in speculators venv
-CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
-  scripts/train.py \
-  --verifier-name-or-path Qwen/Qwen3-8B \
-  --data-path ./output \
-  --save-path ./output/checkpoints \
-  --draft-vocab-size 32000 \
-  --epochs 5 \
-  --total-seq-len 8192 \
-  --speculator-type dflash \
-  --num-layers 5 \
-  --lr 3e-4 \
-  --hidden-states-path ./output/hidden_states \
-  --vllm-endpoint http://localhost:8000/v1 \
-  --on-missing generate \
-  --on-generate cache
-```
-
-///
-
-/// tab | DFlash2
-
-```bash
-# in speculators venv
-CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
-  scripts/train.py \
-  --verifier-name-or-path Qwen/Qwen3-8B \
-  --data-path ./output \
-  --save-path ./output/checkpoints \
-  --epochs 5 \
-  --total-seq-len 8192 \
-  --speculator-type dflash2 \
-  --num-layers 5 \
-  --lr 3e-4 \
-  --hidden-states-path ./output/hidden_states \
-  --vllm-endpoint http://localhost:8000/v1 \
-  --on-missing generate \
-  --on-generate cache
-```
-
-///
-
-/// tab | DSpark
-
-```bash
-# in speculators venv
-CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
-  scripts/train.py \
-  --verifier-name-or-path Qwen/Qwen3-8B \
-  --data-path ./output \
-  --save-path ./output/checkpoints \
-  --draft-vocab-size 32000 \
-  --epochs 5 \
-  --total-seq-len 8192 \
-  --speculator-type dspark \
-  --num-layers 5 \
-  --lr 3e-4 \
-  --loss-fn '{"ce": 0.1, "tv": 0.9}' \
-  --hidden-states-path ./output/hidden_states \
-  --vllm-endpoint http://localhost:8000/v1 \
-  --on-missing generate \
-  --on-generate cache
-```
-
-///
-
-/// tab | MTP
-
-```bash
-# in speculators venv
-CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc_per_node 2 \
-  scripts/train.py \
-  --verifier-name-or-path Qwen/Qwen3.5-9B \
-  --data-path ./output \
-  --save-path ./output/checkpoints \
-  --epochs 3 \
-  --total-seq-len 8192 \
-  --speculator-type mtp \
-  --target-layer-ids 32 \
-  --hidden-states-path ./output/hidden_states \
-  --vllm-endpoint http://localhost:8000/v1 \
-  --on-missing generate \
-  --on-generate cache
-```
-
-Then stitch the finetuned MTP weights back into the verifier checkpoint. This produces a self-contained checkpoint deployable on vLLM with native MTP speculative decoding:
-
-```bash
-python scripts/stitch_mtp.py \
-  ./output/checkpoints/checkpoint_best \
-  Qwen/Qwen3.5-9B \
-  --output-path ./output/stitched
-```
-
-///
-
-**Flags specific to hybrid mode:**
-
-- `--hidden-states-path` - Where the first epoch writes its cache
-- `--on-missing generate` - Generate hidden states on-the-fly when not already cached
-- `--on-generate cache` - Keep generated hidden states for reuse in later epochs
-
-////
-
 **Shared parameters:**
 
 - `--draft-vocab-size 32000` - Reduced vocabulary size. MTP omits it and uses the full verifier vocabulary.
 - `--epochs` - Number of training epochs (the default is 20)
 - `--total-seq-len 8192` - Maximum sequence length for training
 
-**Single GPU:** drop the `torchrun` wrapper and call `python scripts/train.py` directly with the same arguments.
+**Single GPU:** drop the `torchrun` wrapper and call `speculators train` directly with the same arguments.
 
-**Note:** There are a lot of configuration options available at this stage. We've attempted to set sensible defaults but please see the [train.py cli reference](/cli/train.md) to see all available options.
+**Note:** There are a lot of configuration options available at this stage. We've attempted to set sensible defaults but please see the [train cli reference](/cli/train.md) to see all available options.
 
 ## Step 5: Inspect Checkpoints
 
@@ -847,7 +684,7 @@ Per-position acceptance:
 
 ## Estimating Disk Space Requirements
 
-Only relevant for offline and hybrid modes.
+Only relevant for offline mode.
 
 ```python
 # For Llama-3.1-8B:
@@ -873,12 +710,12 @@ torch.cuda.OutOfMemoryError
 
 ```bash
 # Reduce sequence length
-python scripts/train.py --total-seq-len 4096 ...
+speculators train --total-seq-len 4096 ...
 
 # Consider different model configurations
 # e.g. fewer draft layers, or fewer depths for P-EAGLE
-python scripts/train.py --num-layers 1
-python scripts/train.py --num-layers 2 --num-depths 2
+speculators train --num-layers 1
+speculators train --num-layers 2 --num-depths 2
 ```
 
 ### Issue: Out of Memory (vLLM)
@@ -929,7 +766,7 @@ python scripts/launch_vllm.py model -- --tensor-parallel-size 2
 
 ### Issue: Inconsistent training utilization
 
-**Symptoms:** Training logs are bursty, GPU utilization/power draw is inconsistent for the training process. Applies to online and hybrid modes.
+**Symptoms:** Training logs are bursty, and GPU utilization/power draw is inconsistent for the training process. Applies to online mode.
 
 **Solutions:**
 
@@ -941,12 +778,11 @@ python scripts/launch_vllm.py model -- --tensor-parallel-size 2
 
 Each of these runs the full pipeline end to end:
 
-- [`eagle3_qwen3_8b_sharegpt_online_5k.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/eagle3_qwen3_8b_sharegpt_online_5k.sh) -- Eagle-3, online
+- [`eagle3_qwen3_8b_ultrachat_online_5k.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/eagle3_qwen3_8b_ultrachat_online_5k.sh) -- Eagle-3, online
 - [`eagle3_llama3_8b_ultrachat_offline_5k.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/eagle3_llama3_8b_ultrachat_offline_5k.sh) -- Eagle-3, offline
-- [`peagle_qwen3_8b_sharegpt_online_5k.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/peagle_qwen3_8b_sharegpt_online_5k.sh) -- P-EAGLE
-- [`dflash_qwen3_8b_sharegpt_online_5k.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/dflash_qwen3_8b_sharegpt_online_5k.sh) -- DFlash, online
+- [`dflash_qwen3_8b_ultrachat_online_5k.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/dflash_qwen3_8b_ultrachat_online_5k.sh) -- DFlash, online
 - [`dflash_qwen3_8b_ultrachat_online_5k_bestpractices.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/dflash_qwen3_8b_ultrachat_online_5k_bestpractices.sh) -- DFlash, online, with the [best-practices recipe](https://github.com/vllm-project/speculators/issues/979) (D-PACE, block_size=16)
-- [`dflash2_qwen3_8b_sharegpt_online_5k.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/dflash2_qwen3_8b_sharegpt_online_5k.sh) -- DFlash2, online
+- [`dflash2_qwen3_8b_ultrachat_online_5k.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/dflash2_qwen3_8b_ultrachat_online_5k.sh) -- DFlash2, online
 - [`dspark_qwen3_0_6b_sharegpt_online.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/dspark_qwen3_0_6b_sharegpt_online.sh) -- DSpark, online (targets Qwen3-0.6B)
 - [`mtp_qwen3_5_9b_gsm8k_online.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/mtp_qwen3_5_9b_gsm8k_online.sh) -- MTP, online
 
