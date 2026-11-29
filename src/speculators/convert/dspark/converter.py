@@ -6,10 +6,8 @@ Converts an external DSpark checkpoint to a Speculators checkpoint that loads wi
 DSpark is DFlash plus a sequential (Markov) logit-bias head and a per-position
 confidence head (arXiv:2607.05147). The draft transformer body (``layers.*``,
 ``fc``, ``hidden_norm``, ``norm``), the Markov head (``markov_head.*``), and the
-confidence head (``confidence_head.*``) already match ``DSparkDraftModel``, so the
-weights are copied as-is. As with DFlash, the draft borrows the verifier's
-embedding and LM head at runtime, so ``embed_tokens`` / ``lm_head`` /
-``verifier_lm_head`` / ``verifier_norm`` are loaded from the verifier before saving.
+confidence head (``confidence_head.*``) are copied into ``DSparkDraftModel``.
+The verifier supplies the shared embeddings, LM head, and final norm.
 
 Unlike DFlash checkpoints, the DSpark config keeps its algorithm fields flat at the
 top level (there is no nested ``dflash_config`` block).
@@ -39,6 +37,7 @@ _NON_TRANSFORMER_KEYS = frozenset(
         "architectures",
         "auto_map",
         "block_size",
+        "sample_from_anchor",
         "mask_token_id",
         "target_layer_ids",
         "num_anchors",
@@ -67,9 +66,7 @@ _VERIFIER_FILLED_KEYS = frozenset(
 class DSparkConverter:
     """Convert an external DSpark checkpoint to speculators format.
 
-    Copies the draft transformer body, Markov head, and confidence head as-is and
-    fills the embedding, LM head, and verifier norm from the verifier model so the
-    saved checkpoint is self-contained.
+    Copies the draft transformer body, Markov head, and confidence head.
     """
 
     def convert(
@@ -89,7 +86,7 @@ class DSparkConverter:
         logger.info(f"Loaded {len(weights)} weights")
 
         config = self._build_config(
-            source_config, base_model, aux_hidden_state_layer_ids
+            source_config, base_model, aux_hidden_state_layer_ids, cache_dir=cache_dir
         )
         saved_path = self._save(config, weights, output_path)
         logger.success(f"Saved to: {saved_path}")
@@ -102,15 +99,21 @@ class DSparkConverter:
         source_config: dict,
         base_model: str,
         aux_hidden_state_layer_ids: list[int] | None,
+        cache_dir: str | Path | None = None,
     ) -> DSparkSpeculatorConfig:
         block_size = source_config.get("block_size")
         if block_size is None:
             raise ValueError("Checkpoint config has no top-level `block_size`")
+        # DeepSeek DSpark predicts from the anchor and all mask positions.
+        sample_from_anchor = source_config.get("sample_from_anchor", True)
+        speculative_tokens = block_size if sample_from_anchor else block_size - 1
         transformer_config = {
             k: v for k, v in source_config.items() if k not in _NON_TRANSFORMER_KEYS
         }
 
-        verifier_config_dict, _ = PretrainedConfig.get_config_dict(base_model)
+        verifier_config_dict, _ = PretrainedConfig.get_config_dict(
+            base_model, cache_dir=cache_dir
+        )
         source_hidden = transformer_config.get("hidden_size")
         target_hidden = verifier_config_dict.get("hidden_size")
         if source_hidden and target_hidden and source_hidden != target_hidden:
@@ -141,9 +144,7 @@ class DSparkConverter:
         speculators_config = SpeculatorsConfig(
             algorithm="dspark",
             proposal_methods=[
-                GreedyTokenProposalConfig(
-                    speculative_tokens=block_size - 1,
-                )
+                GreedyTokenProposalConfig(speculative_tokens=speculative_tokens)
             ],
             default_proposal_method="greedy",
             verifier=VerifierConfig(
@@ -156,6 +157,7 @@ class DSparkConverter:
             transformer_layer_config=transformer_config,  # type: ignore[arg-type]
             draft_vocab_size=transformer_config["vocab_size"],
             block_size=block_size,
+            sample_from_anchor=sample_from_anchor,
             aux_hidden_state_layer_ids=aux_hidden_state_layer_ids,
             mask_token_id=mask_token_id,
             markov_rank=source_config.get("markov_rank", 256),
@@ -176,7 +178,9 @@ class DSparkConverter:
         model = DSparkDraftModel(config=config)
 
         body = {k: v for k, v in weights.items() if k not in ("t2d", "d2t")}
-        missing, unexpected = model.load_state_dict(body, strict=False)
+        missing, unexpected = model.load_state_dict(
+            model.remap_checkpoint_keys_for_load(body), strict=False
+        )
         if unexpected:
             raise ValueError(
                 "Unexpected keys in checkpoint -- the structure does not match "
@@ -187,8 +191,6 @@ class DSparkConverter:
             raise ValueError(f"Draft weights missing after load: {critical_missing}")
         logger.debug(f"Keys loaded from verifier at save time: {missing}")
 
-        # embed_tokens / lm_head / verifier_lm_head / verifier_norm come from the
-        # verifier; without this they would be saved as NaN.
         model.load_verifier_weights()
 
         model.to(dtype=next(iter(body.values())).dtype)  # type: ignore[call-arg]
@@ -203,7 +205,7 @@ class DSparkConverter:
             logger.error(f"Validation failed: {exc}")
             raise
         state_dict = model.state_dict()
-        names = ["fc.weight", "lm_head.weight", "embed_tokens.weight"]
+        names = ["backbone.fc.weight", "lm_head.weight", "embed_tokens.weight"]
         if getattr(model, "markov_head", None) is not None:
             names.append("markov_head.markov_w2.weight")
         if getattr(model, "confidence_head", None) is not None:
